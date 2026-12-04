@@ -109,7 +109,7 @@ function emitLog(
     return;
   }
   const target: LoggerLike = logger ?? console;
-  const msg = `[nodemiddleware] ${event.event.toUpperCase()} ${event.method ?? 'UNKNOWN'} ${event.path}`;
+  const msg = `[req-shield] ${event.event.toUpperCase()} ${event.method ?? 'UNKNOWN'} ${event.path}`;
   if (event.level === 'warn') {
     target.warn?.(msg, event);
   } else if (event.level === 'error') {
@@ -150,7 +150,7 @@ function sendBlockedResponse(res: ResponseLike, statusCode: number, body: unknow
  * Usage:
  * ```ts
  * import express from 'express';
- * import earlyBlock from 'nodemiddleware';
+ * import earlyBlock from 'req-shield';
  *
  * const app = express();
  * app.use(earlyBlock());

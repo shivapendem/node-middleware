@@ -1,4 +1,4 @@
-# nodemiddleware
+# req-shield
 
 Zero-dependency Node.js / Express security middleware for **early request blocking**, **path-traversal defense**, and **vulnerability scanner probe protection**.
 
@@ -6,7 +6,7 @@ Designed to be used just like `compression()`:
 
 ```ts
 import express from 'express';
-import earlyBlock from 'nodemiddleware';
+import earlyBlock from 'req-shield';
 
 const app = express();
 app.use(earlyBlock());
@@ -24,7 +24,7 @@ app.use(earlyBlock());
 ## Installation
 
 ```bash
-npm install nodemiddleware
+npm install req-shield
 ```
 
 ## Usage
@@ -33,7 +33,7 @@ npm install nodemiddleware
 
 ```ts
 import express from 'express';
-import earlyBlock from 'nodemiddleware';
+import earlyBlock from 'req-shield';
 
 const app = express();
 
@@ -45,7 +45,7 @@ app.use(earlyBlock());
 
 ```js
 const express = require('express');
-const earlyBlock = require('nodemiddleware');
+const earlyBlock = require('req-shield');
 
 const app = express();
 app.use(earlyBlock());
@@ -54,7 +54,7 @@ app.use(earlyBlock());
 ### Zero-config drop-in (`earlyBlockProbes`)
 
 ```ts
-import { earlyBlockProbes } from 'nodemiddleware';
+import { earlyBlockProbes } from 'req-shield';
 
 app.use(earlyBlockProbes);
 ```
@@ -63,7 +63,7 @@ app.use(earlyBlockProbes);
 
 ```ts
 import http from 'node:http';
-import earlyBlock from 'nodemiddleware';
+import earlyBlock from 'req-shield';
 
 const guard = earlyBlock();
 
@@ -81,7 +81,7 @@ The middleware returned by `earlyBlock()` provides chainable methods to add requ
 
 ```ts
 import express from 'express';
-import earlyBlock from 'nodemiddleware';
+import earlyBlock from 'req-shield';
 
 const app = express();
 const guard = earlyBlock();

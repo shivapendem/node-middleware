@@ -66,7 +66,7 @@ function runMiddleware(mw, reqOverrides = {}) {
   return { req, res, nextCalled };
 }
 
-describe('nodemiddleware / earlyBlock', () => {
+describe('req-shield / earlyBlock', () => {
   it('supports both ESM default import and CommonJS require() like compression()', () => {
     assert.equal(typeof earlyBlock, 'function');
     assert.equal(typeof cjsEarlyBlock, 'function');
