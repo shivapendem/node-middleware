@@ -1,5 +1,5 @@
 {
-  "name": "node-middleware",
+  "name": "nodemiddleware",
   "version": "1.0.0",
   "description": "Zero-dependency Node.js / Express security middleware for early request blocking, path-traversal defense, and scanner probe protection.",
   "main": "./dist/cjs/index.js",

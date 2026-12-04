@@ -1,4 +1,4 @@
-# node-middleware
+# nodemiddleware
 
 Zero-dependency Node.js / Express security middleware for **early request blocking**, **path-traversal defense**, and **vulnerability scanner probe protection**.
 
@@ -6,7 +6,7 @@ Designed to be used just like `compression()`:
 
 ```ts
 import express from 'express';
-import earlyBlock from 'node-middleware';
+import earlyBlock from 'nodemiddleware';
 
 const app = express();
 app.use(earlyBlock());
@@ -24,7 +24,7 @@ app.use(earlyBlock());
 ## Installation
 
 ```bash
-npm install node-middleware
+npm install nodemiddleware
 ```
 
 ## Usage
@@ -33,7 +33,7 @@ npm install node-middleware
 
 ```ts
 import express from 'express';
-import earlyBlock from 'node-middleware';
+import earlyBlock from 'nodemiddleware';
 
 const app = express();
 
@@ -45,7 +45,7 @@ app.use(earlyBlock());
 
 ```js
 const express = require('express');
-const earlyBlock = require('node-middleware');
+const earlyBlock = require('nodemiddleware');
 
 const app = express();
 app.use(earlyBlock());
@@ -54,7 +54,7 @@ app.use(earlyBlock());
 ### Zero-config drop-in (`earlyBlockProbes`)
 
 ```ts
-import { earlyBlockProbes } from 'node-middleware';
+import { earlyBlockProbes } from 'nodemiddleware';
 
 app.use(earlyBlockProbes);
 ```
@@ -63,7 +63,7 @@ app.use(earlyBlockProbes);
 
 ```ts
 import http from 'node:http';
-import earlyBlock from 'node-middleware';
+import earlyBlock from 'nodemiddleware';
 
 const guard = earlyBlock();
 
@@ -81,7 +81,7 @@ The middleware returned by `earlyBlock()` provides chainable methods to add requ
 
 ```ts
 import express from 'express';
-import earlyBlock from 'node-middleware';
+import earlyBlock from 'nodemiddleware';
 
 const app = express();
 const guard = earlyBlock();
