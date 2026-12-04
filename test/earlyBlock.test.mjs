@@ -1,0 +1,436 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { createRequire } from 'node:module';
+import { PassThrough } from 'node:stream';
+import { describe, it } from 'node:test';
+
+import earlyBlock, {
+  DEFAULT_BLOCKED_PATTERNS,
+  earlyBlockProbes,
+  extractPathname,
+  hasPathTraversal,
+} from '../dist/esm/index.js';
+
+const require = createRequire(import.meta.url);
+const cjsEarlyBlock = require('../dist/cjs/index.js');
+
+function createMockReq(overrides = {}) {
+  return {
+    url: '/',
+    originalUrl: undefined,
+    method: 'GET',
+    headers: {},
+    socket: { remoteAddress: '127.0.0.1' },
+    ...overrides,
+  };
+}
+
+function createMockRes() {
+  const res = {
+    statusCode: 200,
+    headers: {},
+    body: undefined,
+    ended: false,
+    status(code) {
+      res.statusCode = code;
+      return res;
+    },
+    json(payload) {
+      res.body = payload;
+      res.ended = true;
+      return res;
+    },
+    send(payload) {
+      res.body = payload;
+      res.ended = true;
+      return res;
+    },
+    setHeader(name, value) {
+      res.headers[name.toLowerCase()] = value;
+    },
+    end(chunk) {
+      res.body = chunk;
+      res.ended = true;
+    },
+  };
+  return res;
+}
+
+function runMiddleware(mw, reqOverrides = {}) {
+  const req = createMockReq(reqOverrides);
+  const res = createMockRes();
+  let nextCalled = false;
+  mw(req, res, () => {
+    nextCalled = true;
+  });
+  return { req, res, nextCalled };
+}
+
+describe('node-middleware / earlyBlock', () => {
+  it('supports both ESM default import and CommonJS require() like compression()', () => {
+    assert.equal(typeof earlyBlock, 'function');
+    assert.equal(typeof cjsEarlyBlock, 'function');
+    assert.equal(typeof cjsEarlyBlock.earlyBlockProbes, 'function');
+
+    const mwEsm = earlyBlock();
+    const mwCjs = cjsEarlyBlock();
+
+    const ok = runMiddleware(mwEsm, { originalUrl: '/api/health' });
+    assert.equal(ok.nextCalled, true);
+
+    const blocked = runMiddleware(mwCjs, { originalUrl: '/.env' });
+    assert.equal(blocked.nextCalled, false);
+    assert.equal(blocked.res.statusCode, 404);
+    assert.deepEqual(blocked.res.body, { detail: 'Not Found' });
+  });
+
+  it('allows legitimate requests and ignores query strings and fragments', () => {
+    const mw = earlyBlock();
+
+    for (const url of [
+      '/api/v1/users',
+      '/api/search?text=../../etc/passwd&q=.env',
+      '/api/chat?msg=%EF%BC%8E%EF%BC%8E%2Fsecret',
+      '/docs/guide#../section',
+    ]) {
+      const { nextCalled, res } = runMiddleware(mw, { originalUrl: url });
+      assert.equal(nextCalled, true, `Expected ${url} to pass`);
+      assert.equal(res.ended, false);
+    }
+  });
+
+  it('blocks path traversal including URL-encoded, double-encoded, overlong, and unicode lookalikes', () => {
+    const mw = earlyBlock();
+
+    const traversalPaths = [
+      '/../etc/passwd',
+      '/api/files/../../secret',
+      '/..',
+      '/%2e%2e/%2e%2e/etc/passwd',
+      '/%252e%252e%252fetc/passwd',
+      '/%c0%ae%c0%ae/%c0%afetc/passwd',
+      '/\uFF0E\uFF0E\uFF0Fetc/passwd',
+      '/\u2025\u2215secret',
+      '/..\\..\\windows\\win.ini',
+      '/%u002e%u002e%u002fconfig',
+    ];
+
+    for (const url of traversalPaths) {
+      const { nextCalled, res } = runMiddleware(mw, { originalUrl: url });
+      assert.equal(nextCalled, false, `Expected traversal ${url} to be blocked`);
+      assert.equal(res.statusCode, 404);
+    }
+  });
+
+  it('blocks default vulnerability scanner probe patterns (case-insensitive)', () => {
+    const mw = earlyBlock();
+    assert.ok(DEFAULT_BLOCKED_PATTERNS.includes('/.env'));
+
+    for (const url of [
+      '/.env',
+      '/.ENV',
+      '/.git/HEAD',
+      '/wp-admin/install.php',
+      '/WP-LOGIN.php',
+      '/phpmyadmin/',
+      '/actuator/env',
+      '/.DS_Store',
+      '/backup.sql',
+      '/shell.php',
+    ]) {
+      const { nextCalled, res } = runMiddleware(mw, { originalUrl: url });
+      assert.equal(nextCalled, false, `Expected probe ${url} to be blocked`);
+      assert.equal(res.statusCode, 404);
+    }
+  });
+
+  it('blocks dangerous file extensions', () => {
+    const mw = earlyBlock();
+
+    for (const url of ['/app.bak', '/settings.old', '/.index.swp', '/prod.env']) {
+      const { nextCalled, res } = runMiddleware(mw, { originalUrl: url });
+      assert.equal(nextCalled, false, `Expected extension ${url} to be blocked`);
+      assert.equal(res.statusCode, 404);
+    }
+  });
+
+  it('supports allowPaths while still enforcing path traversal protection', () => {
+    const mw = earlyBlock({
+      allowPaths: ['/public/actuator', /^\/legacy\/.*\.php$/i],
+    });
+
+    assert.equal(
+      runMiddleware(mw, { originalUrl: '/public/actuator' }).nextCalled,
+      true,
+    );
+    assert.equal(
+      runMiddleware(mw, { originalUrl: '/legacy/report.php' }).nextCalled,
+      true,
+    );
+    // Path traversal is still blocked even if path resembles allowlist
+    assert.equal(
+      runMiddleware(mw, { originalUrl: '/public/actuator/../../.env' }).nextCalled,
+      false,
+    );
+  });
+
+  it('supports extraPatterns, extraExtensions, and custom statusCode/responseBody/onBlock', () => {
+    const events = [];
+    const mw = earlyBlock({
+      extraPatterns: ['/admin-secret'],
+      extraExtensions: ['log'],
+      statusCode: 403,
+      responseBody: (_req, ctx) => ({ blocked: true, reason: ctx.reason }),
+      onBlock: (_req, _res, ctx) => events.push(ctx),
+    });
+
+    const r1 = runMiddleware(mw, { originalUrl: '/admin-secret/panel' });
+    assert.equal(r1.nextCalled, false);
+    assert.equal(r1.res.statusCode, 403);
+    assert.deepEqual(r1.res.body, { blocked: true, reason: 'probe_pattern' });
+
+    const r2 = runMiddleware(mw, { originalUrl: '/var/error.log' });
+    assert.equal(r2.nextCalled, false);
+    assert.equal(r2.res.statusCode, 403);
+    assert.deepEqual(r2.res.body, { blocked: true, reason: 'blocked_extension' });
+
+    assert.equal(events.length, 2);
+  });
+
+  it('supports method, IP, User-Agent, and custom blockIf protection', () => {
+    const mw = earlyBlock({
+      blockedMethods: ['TRACE'],
+      blockedIps: ['10.0.0.99'],
+      trustProxy: true,
+      blockedUserAgents: ['sqlmap', /nikto/i],
+      blockIf: (req) => (req.headers?.['x-evil'] === '1' ? 'evil_header' : false),
+    });
+
+    assert.equal(runMiddleware(mw, { method: 'TRACE' }).nextCalled, false);
+    assert.equal(
+      runMiddleware(mw, { headers: { 'x-forwarded-for': '10.0.0.99, 1.2.3.4' } })
+        .nextCalled,
+      false,
+    );
+    assert.equal(
+      runMiddleware(mw, { headers: { 'user-agent': 'sqlmap/1.7' } }).nextCalled,
+      false,
+    );
+    assert.equal(
+      runMiddleware(mw, { headers: { 'user-agent': 'Nikto/2.1' } }).nextCalled,
+      false,
+    );
+    assert.equal(
+      runMiddleware(mw, { headers: { 'x-evil': '1' } }).nextCalled,
+      false,
+    );
+    assert.equal(
+      runMiddleware(mw, {
+        method: 'GET',
+        headers: { 'user-agent': 'Mozilla/5.0', 'x-forwarded-for': '8.8.8.8' },
+      }).nextCalled,
+      true,
+    );
+  });
+
+  it('exports earlyBlockProbes as a ready-to-use middleware and path helpers', () => {
+    assert.equal(runMiddleware(earlyBlockProbes, { originalUrl: '/.git' }).nextCalled, false);
+    assert.equal(runMiddleware(earlyBlockProbes, { originalUrl: '/ok' }).nextCalled, true);
+    assert.equal(hasPathTraversal('/a/../b'), true);
+    assert.equal(extractPathname('/a/b?x=1#y'), '/a/b');
+  });
+
+  it('works with Node http.IncomingMessage and http.ServerResponse', () => {
+    const mw = earlyBlock();
+
+    const makeHttpPair = (url) => {
+      const socket = new PassThrough();
+      const req = new http.IncomingMessage(socket);
+      req.url = url;
+      req.method = 'GET';
+      const res = new http.ServerResponse(req);
+      let rawChunks = '';
+      socket.on('data', (chunk) => {
+        rawChunks += chunk.toString();
+      });
+      res.assignSocket(socket);
+      return { req, res, getRaw: () => rawChunks };
+    };
+
+    const ok = makeHttpPair('/api/ping');
+    let okNext = false;
+    mw(ok.req, ok.res, () => {
+      okNext = true;
+    });
+    assert.equal(okNext, true);
+
+    const blocked = makeHttpPair('/.env');
+    let blockedNext = false;
+    mw(blocked.req, blocked.res, () => {
+      blockedNext = true;
+    });
+    assert.equal(blockedNext, false);
+    assert.equal(blocked.res.statusCode, 404);
+    assert.ok(blocked.getRaw().includes('{"detail":"Not Found"}'));
+  });
+
+  it('supports excludePatterns and excludeExtensions in options to remove predefined rules', () => {
+    const mw = earlyBlock({
+      excludePatterns: ['/actuator', '.php'],
+      excludeExtensions: ['.bak'],
+    });
+
+    assert.equal(runMiddleware(mw, { originalUrl: '/actuator/health' }).nextCalled, true);
+    assert.equal(runMiddleware(mw, { originalUrl: '/legacy/page.php' }).nextCalled, true);
+    assert.equal(runMiddleware(mw, { originalUrl: '/file.bak' }).nextCalled, true);
+    // Other predefined patterns remain blocked
+    assert.equal(runMiddleware(mw, { originalUrl: '/.env' }).nextCalled, false);
+  });
+
+  it('supports chainable methods to add/remove blocked paths, allowed paths, and extensions', () => {
+    const mw = earlyBlock();
+
+    // Initially /actuator is blocked and /custom-secret is allowed
+    assert.equal(runMiddleware(mw, { originalUrl: '/actuator/info' }).nextCalled, false);
+    assert.equal(runMiddleware(mw, { originalUrl: '/custom-secret' }).nextCalled, true);
+
+    // Add blocked paths & remove predefined /actuator
+    mw.addBlockedPath('/custom-secret')
+      .addBlockedPaths(['/internal-a', '/internal-b'])
+      .removeBlockedPath('/actuator')
+      .removeBlockedPaths(['/pma', '.php']);
+
+    assert.equal(runMiddleware(mw, { originalUrl: '/custom-secret' }).nextCalled, false);
+    assert.equal(runMiddleware(mw, { originalUrl: '/internal-a/x' }).nextCalled, false);
+    assert.equal(runMiddleware(mw, { originalUrl: '/actuator/info' }).nextCalled, true);
+    assert.equal(runMiddleware(mw, { originalUrl: '/pma' }).nextCalled, true);
+    assert.equal(runMiddleware(mw, { originalUrl: '/status.php' }).nextCalled, true);
+
+    assert.ok(mw.getBlockedPatterns().includes('/custom-secret'));
+    assert.equal(mw.getBlockedPatterns().includes('/actuator'), false);
+
+    // Add and remove allowed paths (ignores)
+    mw.addAllowedPath('/.git/public-badge');
+    assert.equal(runMiddleware(mw, { originalUrl: '/.git/public-badge' }).nextCalled, true);
+    assert.equal(mw.getAllowedPaths().length, 1);
+
+    mw.removeAllowedPath('/.git/public-badge');
+    assert.equal(runMiddleware(mw, { originalUrl: '/.git/public-badge' }).nextCalled, false);
+    assert.equal(mw.getAllowedPaths().length, 0);
+
+    // Add and remove blocked extensions
+    mw.addBlockedExtension('log').removeBlockedExtension('bak');
+    assert.equal(runMiddleware(mw, { originalUrl: '/app.log' }).nextCalled, false);
+    assert.equal(runMiddleware(mw, { originalUrl: '/app.bak' }).nextCalled, true);
+    assert.ok(mw.getBlockedExtensions().includes('log'));
+    assert.equal(mw.getBlockedExtensions().includes('bak'), false);
+  });
+
+  it('sanitizes XSS, null bytes, NoSQL operators, prototype pollution, and SQLi when enableSanitization is true', () => {
+    const mw = earlyBlock({
+      enableSanitization: true,
+      sanitization: {
+        stripSqlInjection: true,
+        trimStrings: true,
+      },
+    });
+
+    const payload = JSON.parse(
+      '{"name":"  <script>alert(1)</script>Alice\\u0000  ","bio":"javascript:evil() <img onerror=alert(1) src=x>","filter":{"$gt":"","ok":"yes"},"__proto__":{"admin":true},"sql":"1; DROP TABLE users -- comment"}',
+    );
+
+    const { req, nextCalled } = runMiddleware(mw, {
+      originalUrl: '/api/profile',
+      method: 'POST',
+      query: { q: '<script>x</script>hello%00', $ne: '1' },
+      body: payload,
+      params: { id: '42/*comment*/' },
+    });
+
+    assert.equal(nextCalled, true);
+    assert.equal(req.query.q, 'hello');
+    assert.equal('$ne' in req.query, false);
+
+    assert.equal(req.body.name, 'Alice');
+    assert.equal(req.body.bio, 'evil() <img  src=x>');
+    assert.deepEqual(req.body.filter, { ok: 'yes' });
+    assert.equal(Object.prototype.hasOwnProperty.call(req.body, '__proto__'), false);
+    assert.equal(req.body.sql, '1 TABLE users');
+    assert.equal(req.params.id, '42');
+  });
+
+  it('does not mutate req.body or req.query when enableSanitization is false (default)', () => {
+    const mw = earlyBlock();
+    const { req, nextCalled } = runMiddleware(mw, {
+      originalUrl: '/api/comments',
+      body: { html: '<script>alert(1)</script>' },
+      query: { q: '<script>x</script>' },
+    });
+
+    assert.equal(nextCalled, true);
+    assert.equal(req.body.html, '<script>alert(1)</script>');
+    assert.equal(req.query.q, '<script>x</script>');
+  });
+
+  it('supports blockPrototypePollution, blockNoSqlInjection, maxUrlLength, and enableSecurityHeaders', () => {
+    const mw = earlyBlock({
+      blockPrototypePollution: true,
+      blockNoSqlInjection: true,
+      maxUrlLength: 40,
+      enableSecurityHeaders: true,
+    });
+
+    const protoPayload = JSON.parse('{"__proto__":{"polluted":true}}');
+    const rProto = runMiddleware(mw, {
+      originalUrl: '/api/test',
+      body: protoPayload,
+    });
+    assert.equal(rProto.nextCalled, false);
+    assert.equal(rProto.res.statusCode, 404);
+    assert.equal(rProto.res.headers['x-content-type-options'], 'nosniff');
+    assert.equal(rProto.res.headers['x-frame-options'], 'DENY');
+
+    const rNoSql = runMiddleware(mw, {
+      originalUrl: '/api/users',
+      query: { $where: '1==1' },
+    });
+    assert.equal(rNoSql.nextCalled, false);
+
+    const rLong = runMiddleware(mw, {
+      originalUrl: '/api/' + 'a'.repeat(50),
+    });
+    assert.equal(rLong.nextCalled, false);
+
+    const rOk = runMiddleware(mw, { originalUrl: '/api/ok' });
+    assert.equal(rOk.nextCalled, true);
+    assert.equal(rOk.res.headers['x-content-type-options'], 'nosniff');
+    assert.equal(rOk.res.headers['referrer-policy'], 'no-referrer');
+  });
+
+  it('emits structured logs when enableLogging is true', () => {
+    const logs = [];
+    const mw = earlyBlock({
+      enableLogging: true,
+      enableSanitization: true,
+      logAllowed: true,
+      logger: (event) => logs.push(event),
+    });
+
+    runMiddleware(mw, { originalUrl: '/.env' });
+    runMiddleware(mw, {
+      originalUrl: '/api/items',
+      body: { title: '<script>bad</script>clean' },
+    });
+    runMiddleware(mw, { originalUrl: '/api/health' });
+
+    assert.equal(logs[0].event, 'blocked');
+    assert.equal(logs[0].level, 'warn');
+    assert.equal(logs[0].reason, 'probe_pattern');
+
+    assert.equal(logs[1].event, 'sanitized');
+    assert.deepEqual(logs[1].sanitizedTargets, ['body']);
+
+    assert.equal(logs[2].event, 'allowed');
+    assert.equal(logs[3].event, 'allowed');
+  });
+});
