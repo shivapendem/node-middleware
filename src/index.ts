@@ -15,7 +15,9 @@ export {
   sanitizeString,
   sanitizeValue,
 } from './sanitize.js';
+export { StrikeTracker } from './strikeTracker.js';
 export type {
+  AdaptiveBlockingOptions,
   BlockContext,
   BlockReason,
   EarlyBlockMiddleware,
@@ -28,6 +30,7 @@ export type {
   ResponseLike,
   SanitizationOptions,
   SanitizeTarget,
+  StrikeInfo,
 } from './types.js';
 
 export default earlyBlock;

@@ -142,6 +142,30 @@ app.use(
 );
 ```
 
+### Adaptive Rate Limiting (Strike System)
+
+Automatically temporarily block all requests from any IP that triggers too many blocks in a sliding time window:
+
+```ts
+const guard = earlyBlock({
+  enableAdaptiveBlocking: true,
+  adaptiveBlocking: {
+    maxStrikes: 5,           // ban after > 5 blocked requests
+    windowSeconds: 60,       // within a 60-second window
+    blockDurationSeconds: 300, // ban all requests for 5 minutes
+    strikeStatusCode: 429,
+    exemptIps: ['127.0.0.1'],
+  },
+});
+
+app.use(guard);
+
+// Runtime inspection & management
+guard.getStrikeInfo('203.0.113.10');
+guard.unblockIp('203.0.113.10');
+guard.clearStrikes();
+```
+
 ### Custom Configuration
 
 ```ts
@@ -199,6 +223,9 @@ app.use(
 | `enableLogging` | `boolean` | `false` | Enable structured logging for blocked and sanitized requests. |
 | `logAllowed` | `boolean` | `false` | Also log allowed requests when `enableLogging` is `true`. |
 | `logger` | `LoggerLike \| ((event) => void)` | `console` | Custom logger object or event callback. |
+| `enableAdaptiveBlocking` | `boolean` | `false` | Enable in-memory strike tracking to temporarily ban repeat-offending IPs. |
+| `adaptiveBlocking` | `AdaptiveBlockingOptions` | `{}` | Configure `maxStrikes`, `windowSeconds`, `blockDurationSeconds`, `strikeStatusCode`, `exemptIps`, `maxTrackedIps`. |
+| `dryRun` | `boolean` | `false` | Report-only mode: logs and calls `onBlock` with `dryRun: true`, then calls `next()` without blocking. |
 
 ## Scripts
 

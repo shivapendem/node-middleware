@@ -9,6 +9,7 @@ import {
   hasPrototypePollutionKey,
   sanitizeValue,
 } from './sanitize.js';
+import { StrikeTracker } from './strikeTracker.js';
 import type {
   BlockContext,
   BlockReason,
@@ -109,7 +110,8 @@ function emitLog(
     return;
   }
   const target: LoggerLike = logger ?? console;
-  const msg = `[req-shield] ${event.event.toUpperCase()} ${event.method ?? 'UNKNOWN'} ${event.path}`;
+  const prefix = event.dryRun ? '[req-shield] [DRY-RUN]' : '[req-shield]';
+  const msg = `${prefix} ${event.event.toUpperCase()} ${event.method ?? 'UNKNOWN'} ${event.path}`;
   if (event.level === 'warn') {
     target.warn?.(msg, event);
   } else if (event.level === 'error') {
@@ -186,7 +188,19 @@ export function earlyBlock(options: EarlyBlockOptions = {}): EarlyBlockMiddlewar
     enableLogging = false,
     logAllowed = false,
     logger,
+    enableAdaptiveBlocking = false,
+    adaptiveBlocking = {},
+    dryRun = false,
   } = options;
+
+  const strikeTracker = enableAdaptiveBlocking
+    ? new StrikeTracker(adaptiveBlocking)
+    : null;
+  const strikeStatusCode = adaptiveBlocking.strikeStatusCode ?? 429;
+  const strikeResponseBody = adaptiveBlocking.strikeResponseBody ?? {
+    detail: 'Too Many Requests',
+  };
+  const exemptIps = adaptiveBlocking.exemptIps ?? [];
 
   const activePatternSet = new Set<string>(
     [...(patterns ?? DEFAULT_BLOCKED_PATTERNS), ...extraPatterns].map((p) =>
@@ -226,6 +240,8 @@ export function earlyBlock(options: EarlyBlockOptions = {}): EarlyBlockMiddlewar
     const rawPath = extractPathname(rawUrl);
     const method = req.method?.toUpperCase();
     const clientIp = getClientIp(req, trustProxy);
+    const userAgent = getHeader(req, 'user-agent');
+    const referer = getHeader(req, 'referer');
 
     if (enableSecurityHeaders) {
       applySecurityHeaders(res);
@@ -234,74 +250,111 @@ export function earlyBlock(options: EarlyBlockOptions = {}): EarlyBlockMiddlewar
     const reject = (
       reason: BlockReason,
       detail?: string,
+      blockedBy?: string,
       overrideStatus?: number,
+      overrideBody?: unknown,
     ): void => {
       const effectiveStatus = overrideStatus ?? statusCode;
+      const isAdaptiveExempt =
+        !clientIp ||
+        (exemptIps.length > 0 && matchesAny(clientIp, exemptIps));
+
+      if (strikeTracker && reason !== 'rate_limited' && !isAdaptiveExempt) {
+        strikeTracker.recordStrike(clientIp);
+      }
+
       const ctx: BlockContext = {
         reason,
         detail,
         path: rawPath,
         method,
         ip: clientIp,
+        dryRun,
       };
       emitLog(enableLogging, logger, {
         level: 'warn',
         event: 'blocked',
         path: rawPath,
+        url: rawUrl,
         method,
         ip: clientIp,
+        userAgent,
+        referer,
         reason,
+        blockedBy: blockedBy ?? reason,
         detail,
         statusCode: effectiveStatus,
+        dryRun,
       });
       onBlock?.(req, res, ctx);
+      if (dryRun) {
+        next();
+        return;
+      }
+      const bodySource = overrideBody !== undefined ? overrideBody : responseBody;
       const body =
-        typeof responseBody === 'function'
-          ? (responseBody as (r: RequestLike, c: BlockContext) => unknown)(req, ctx)
-          : responseBody;
+        typeof bodySource === 'function'
+          ? (bodySource as (r: RequestLike, c: BlockContext) => unknown)(req, ctx)
+          : bodySource;
       sendBlockedResponse(res, effectiveStatus, body);
     };
 
-    // 0. Max URL length check
+    // 0a. Adaptive rate limiting / strike ban check (blocks all requests from banned IPs)
+    if (
+      strikeTracker &&
+      clientIp &&
+      !(exemptIps.length > 0 && matchesAny(clientIp, exemptIps)) &&
+      strikeTracker.isBlocked(clientIp)
+    ) {
+      reject(
+        'rate_limited',
+        'Temporarily blocked due to repeated violations',
+        'adaptiveBlocking',
+        strikeStatusCode,
+        strikeResponseBody,
+      );
+      return;
+    }
+
+    // 0b. Max URL length check
     if (typeof maxUrlLength === 'number' && rawUrl.length > maxUrlLength) {
-      reject('url_too_long', `length=${rawUrl.length}`);
+      reject('url_too_long', `length=${rawUrl.length}`, 'maxUrlLength');
       return;
     }
 
     // 1. Method checks
     if (method) {
       if (allowedMethodSet && !allowedMethodSet.has(method)) {
-        reject('blocked_method', method);
+        reject('blocked_method', method, `allowedMethods:${method}`);
         return;
       }
       if (blockedMethodSet.has(method)) {
-        reject('blocked_method', method);
+        reject('blocked_method', method, `blockedMethods:${method}`);
         return;
       }
     }
 
     // 2. IP allow/block checks
     if (allowedIps && (!clientIp || !matchesAny(clientIp, allowedIps))) {
-      reject('blocked_ip', clientIp);
+      reject('blocked_ip', clientIp, 'allowedIps');
       return;
     }
     if (blockedIps.length > 0 && clientIp && matchesAny(clientIp, blockedIps)) {
-      reject('blocked_ip', clientIp);
+      reject('blocked_ip', clientIp, `blockedIps:${clientIp}`);
       return;
     }
 
     // 3. User-Agent checks
-    if (blockedUserAgents.length > 0) {
-      const ua = getHeader(req, 'user-agent');
-      if (ua && matchesSubstringOrRegex(ua, blockedUserAgents)) {
-        reject('blocked_user_agent', ua);
+    if (blockedUserAgents.length > 0 && userAgent) {
+      if (matchesSubstringOrRegex(userAgent, blockedUserAgents)) {
+        reject('blocked_user_agent', userAgent, 'blockedUserAgents');
         return;
       }
     }
 
     // 4. Path traversal checks (always enforced before allowPaths unless disabled)
     if (blockPathTraversal && hasPathTraversal(rawPath, maxDecodeDepth)) {
-      reject('path_traversal', rawPath);
+      reject('path_traversal', rawPath, 'blockPathTraversal');
       return;
     }
 
@@ -315,14 +368,14 @@ export function earlyBlock(options: EarlyBlockOptions = {}): EarlyBlockMiddlewar
       // 6. Sensitive probe patterns (.env, .git, wp-admin, etc.)
       for (const pattern of activePatternSet) {
         if (urlPath.includes(pattern)) {
-          reject('probe_pattern', pattern);
+          reject('probe_pattern', pattern, `probePattern:${pattern}`);
           return;
         }
       }
 
       // 7. Dangerous file extensions
       if (extensionRegex && extensionRegex.test(urlPath)) {
-        reject('blocked_extension', urlPath);
+        reject('blocked_extension', urlPath, 'blockedExtension');
         return;
       }
     }
@@ -335,7 +388,11 @@ export function earlyBlock(options: EarlyBlockOptions = {}): EarlyBlockMiddlewar
         hasPrototypePollutionKey(req.body, maxDepth) ||
         hasPrototypePollutionKey(req.params, maxDepth)
       ) {
-        reject('prototype_pollution', 'Prototype pollution key detected');
+        reject(
+          'prototype_pollution',
+          'Prototype pollution key detected',
+          'blockPrototypePollution',
+        );
         return;
       }
     }
@@ -346,7 +403,11 @@ export function earlyBlock(options: EarlyBlockOptions = {}): EarlyBlockMiddlewar
         hasNoSqlOperatorKey(req.body, maxDepth) ||
         hasNoSqlOperatorKey(req.params, maxDepth)
       ) {
-        reject('nosql_injection', 'NoSQL operator key detected');
+        reject(
+          'nosql_injection',
+          'NoSQL operator key detected',
+          'blockNoSqlInjection',
+        );
         return;
       }
     }
@@ -355,10 +416,8 @@ export function earlyBlock(options: EarlyBlockOptions = {}): EarlyBlockMiddlewar
     if (blockIf) {
       const customResult = blockIf(req);
       if (customResult) {
-        reject(
-          'custom',
-          typeof customResult === 'string' ? customResult : undefined,
-        );
+        const detail = typeof customResult === 'string' ? customResult : undefined;
+        reject('custom', detail, detail ? `blockIf:${detail}` : 'blockIf');
         return;
       }
     }
@@ -404,8 +463,11 @@ export function earlyBlock(options: EarlyBlockOptions = {}): EarlyBlockMiddlewar
           level: 'info',
           event: 'sanitized',
           path: rawPath,
+          url: rawUrl,
           method,
           ip: clientIp,
+          userAgent,
+          referer,
           sanitizedTargets,
         });
       }
@@ -416,8 +478,11 @@ export function earlyBlock(options: EarlyBlockOptions = {}): EarlyBlockMiddlewar
         level: 'info',
         event: 'allowed',
         path: rawPath,
+        url: rawUrl,
         method,
         ip: clientIp,
+        userAgent,
+        referer,
       });
     }
 
@@ -501,6 +566,21 @@ export function earlyBlock(options: EarlyBlockOptions = {}): EarlyBlockMiddlewar
   middleware.getBlockedPatterns = () => [...activePatternSet];
   middleware.getAllowedPaths = () => [...activeAllowPaths];
   middleware.getBlockedExtensions = () => [...activeExtensionSet];
+
+  middleware.getStrikeInfo = (ip: string) =>
+    strikeTracker
+      ? strikeTracker.getInfo(ip)
+      : { strikes: 0, blockedUntil: null, isBlocked: false };
+
+  middleware.unblockIp = (ip: string) => {
+    strikeTracker?.unblock(ip);
+    return middleware;
+  };
+
+  middleware.clearStrikes = () => {
+    strikeTracker?.clear();
+    return middleware;
+  };
 
   return middleware;
 }

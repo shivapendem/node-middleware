@@ -63,6 +63,12 @@ export interface EarlyBlockMiddleware extends Middleware {
   getAllowedPaths(): Array<string | RegExp>;
   /** Return a snapshot of currently active blocked extensions. */
   getBlockedExtensions(): string[];
+  /** Return current adaptive-blocking strike info for a client IP. */
+  getStrikeInfo(ip: string): StrikeInfo;
+  /** Manually lift a temporary adaptive ban and clear strikes for an IP. */
+  unblockIp(ip: string): EarlyBlockMiddleware;
+  /** Clear all tracked adaptive-blocking strikes and temporary bans. */
+  clearStrikes(): EarlyBlockMiddleware;
 }
 
 export type BlockReason =
@@ -75,7 +81,57 @@ export type BlockReason =
   | 'prototype_pollution'
   | 'nosql_injection'
   | 'url_too_long'
+  | 'rate_limited'
   | 'custom';
+
+export interface StrikeInfo {
+  strikes: number;
+  blockedUntil: number | null;
+  isBlocked: boolean;
+}
+
+export interface AdaptiveBlockingOptions {
+  /**
+   * Maximum number of blocked attempts allowed within `windowSeconds` before the IP
+   * is temporarily blocked for all requests. Once strikes exceed `maxStrikes`, the IP is banned.
+   * @default 5
+   */
+  maxStrikes?: number;
+  /**
+   * Sliding time window in seconds during which strikes are counted.
+   * @default 60
+   */
+  windowSeconds?: number;
+  /**
+   * Duration in seconds for which a banned IP has all requests blocked.
+   * @default 300
+   */
+  blockDurationSeconds?: number;
+  /**
+   * HTTP status code sent when an IP is temporarily banned by adaptive blocking.
+   * @default 429
+   */
+  strikeStatusCode?: number;
+  /**
+   * Response body (or factory) sent when an IP is temporarily banned by adaptive blocking.
+   * @default { detail: 'Too Many Requests' }
+   */
+  strikeResponseBody?: unknown | ((req: RequestLike, ctx: BlockContext) => unknown);
+  /**
+   * Maximum number of distinct IPs tracked in memory (oldest entry evicted when full).
+   * @default 10000
+   */
+  maxTrackedIps?: number;
+  /**
+   * IPs or RegExps exempt from adaptive strike tracking and temporary bans.
+   */
+  exemptIps?: Array<string | RegExp>;
+  /**
+   * Optional clock function (ms since epoch) for testing.
+   * @default Date.now
+   */
+  now?: () => number;
+}
 
 export type SanitizeTarget = 'body' | 'query' | 'params' | 'headers';
 
@@ -113,11 +169,16 @@ export interface MiddlewareLogEvent {
   level: 'info' | 'warn' | 'error';
   event: 'blocked' | 'sanitized' | 'allowed';
   path: string;
+  url?: string;
   method?: string;
   ip?: string;
+  userAgent?: string;
+  referer?: string;
   reason?: BlockReason;
+  blockedBy?: string;
   detail?: string;
   statusCode?: number;
+  dryRun?: boolean;
   sanitizedTargets?: SanitizeTarget[];
 }
 
@@ -133,6 +194,7 @@ export interface BlockContext {
   path: string;
   method?: string;
   ip?: string;
+  dryRun?: boolean;
 }
 
 export interface EarlyBlockOptions {
@@ -293,4 +355,23 @@ export interface EarlyBlockOptions {
    * Defaults to `console`.
    */
   logger?: LoggerLike | ((event: MiddlewareLogEvent) => void);
+
+  /**
+   * Enable adaptive rate limiting / strike tracking: if an IP triggers blocks more than
+   * `maxStrikes` times in `windowSeconds`, temporarily block all its requests.
+   * @default false
+   */
+  enableAdaptiveBlocking?: boolean;
+
+  /**
+   * Configuration for adaptive rate limiting / strike tracking (used when `enableAdaptiveBlocking` is `true`).
+   */
+  adaptiveBlocking?: AdaptiveBlockingOptions;
+
+  /**
+   * Report-only / dry-run mode: evaluates all blocking rules and invokes `onBlock` and `logger`
+   * with `dryRun: true`, but calls `next()` instead of blocking the request.
+   * @default false
+   */
+  dryRun?: boolean;
 }

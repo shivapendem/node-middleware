@@ -6,6 +6,7 @@ import { describe, it } from 'node:test';
 
 import earlyBlock, {
   DEFAULT_BLOCKED_PATTERNS,
+  StrikeTracker,
   earlyBlockProbes,
   extractPathname,
   hasPathTraversal,
@@ -407,7 +408,7 @@ describe('req-shield / earlyBlock', () => {
     assert.equal(rOk.res.headers['referrer-policy'], 'no-referrer');
   });
 
-  it('emits structured logs when enableLogging is true', () => {
+  it('emits structured enriched logs when enableLogging is true', () => {
     const logs = [];
     const mw = earlyBlock({
       enableLogging: true,
@@ -416,9 +417,16 @@ describe('req-shield / earlyBlock', () => {
       logger: (event) => logs.push(event),
     });
 
-    runMiddleware(mw, { originalUrl: '/.env' });
     runMiddleware(mw, {
-      originalUrl: '/api/items',
+      originalUrl: '/.env?probe=1',
+      headers: {
+        'user-agent': 'ScannerBot/1.0',
+        referer: 'https://evil.example/scan',
+      },
+    });
+    runMiddleware(mw, {
+      originalUrl: '/api/items?page=2',
+      headers: { 'user-agent': 'Mozilla/5.0' },
       body: { title: '<script>bad</script>clean' },
     });
     runMiddleware(mw, { originalUrl: '/api/health' });
@@ -426,11 +434,167 @@ describe('req-shield / earlyBlock', () => {
     assert.equal(logs[0].event, 'blocked');
     assert.equal(logs[0].level, 'warn');
     assert.equal(logs[0].reason, 'probe_pattern');
+    assert.equal(logs[0].blockedBy, 'probePattern:/.env');
+    assert.equal(logs[0].url, '/.env?probe=1');
+    assert.equal(logs[0].path, '/.env');
+    assert.equal(logs[0].method, 'GET');
+    assert.equal(logs[0].ip, '127.0.0.1');
+    assert.equal(logs[0].userAgent, 'ScannerBot/1.0');
+    assert.equal(logs[0].referer, 'https://evil.example/scan');
 
     assert.equal(logs[1].event, 'sanitized');
+    assert.equal(logs[1].url, '/api/items?page=2');
+    assert.equal(logs[1].userAgent, 'Mozilla/5.0');
     assert.deepEqual(logs[1].sanitizedTargets, ['body']);
 
     assert.equal(logs[2].event, 'allowed');
+    assert.equal(logs[2].url, '/api/items?page=2');
     assert.equal(logs[3].event, 'allowed');
+    assert.equal(logs[3].url, '/api/health');
+  });
+
+  it('temporarily blocks an IP after exceeding maxStrikes within windowSeconds and unblocks after blockDurationSeconds', () => {
+    let nowMs = 1_000_000;
+    const events = [];
+    const mw = earlyBlock({
+      enableAdaptiveBlocking: true,
+      adaptiveBlocking: {
+        maxStrikes: 2,
+        windowSeconds: 60,
+        blockDurationSeconds: 120,
+        now: () => nowMs,
+      },
+      onBlock: (_req, _res, ctx) => events.push(ctx),
+    });
+
+    const attackerIp = '203.0.113.10';
+
+    // 1st and 2nd strikes: blocked with 404, but not yet banned
+    assert.equal(
+      runMiddleware(mw, { originalUrl: '/.env', socket: { remoteAddress: attackerIp } }).res.statusCode,
+      404,
+    );
+    assert.equal(
+      runMiddleware(mw, { originalUrl: '/.git', socket: { remoteAddress: attackerIp } }).res.statusCode,
+      404,
+    );
+    assert.equal(mw.getStrikeInfo(attackerIp).strikes, 2);
+    assert.equal(mw.getStrikeInfo(attackerIp).isBlocked, false);
+    // Legitimate request still passes before exceeding maxStrikes
+    assert.equal(
+      runMiddleware(mw, { originalUrl: '/api/health', socket: { remoteAddress: attackerIp } }).nextCalled,
+      true,
+    );
+
+    // 3rd strike (> maxStrikes=2) triggers temporary ban
+    assert.equal(
+      runMiddleware(mw, { originalUrl: '/wp-admin', socket: { remoteAddress: attackerIp } }).res.statusCode,
+      404,
+    );
+    assert.equal(mw.getStrikeInfo(attackerIp).isBlocked, true);
+
+    // Now even legitimate requests from attackerIp are blocked with 429
+    const bannedRes = runMiddleware(mw, {
+      originalUrl: '/api/health',
+      socket: { remoteAddress: attackerIp },
+    });
+    assert.equal(bannedRes.nextCalled, false);
+    assert.equal(bannedRes.res.statusCode, 429);
+    assert.deepEqual(bannedRes.res.body, { detail: 'Too Many Requests' });
+    assert.equal(events.at(-1).reason, 'rate_limited');
+
+    // Different IP is unaffected
+    assert.equal(
+      runMiddleware(mw, { originalUrl: '/api/health', socket: { remoteAddress: '203.0.113.11' } }).nextCalled,
+      true,
+    );
+
+    // Advance clock past blockDurationSeconds (120s) -> ban expires
+    nowMs += 120_000;
+    assert.equal(mw.getStrikeInfo(attackerIp).isBlocked, false);
+    assert.equal(
+      runMiddleware(mw, { originalUrl: '/api/health', socket: { remoteAddress: attackerIp } }).nextCalled,
+      true,
+    );
+  });
+
+  it('expires old strikes outside windowSeconds and supports exemptIps, unblockIp, clearStrikes, and maxTrackedIps', () => {
+    let nowMs = 2_000_000;
+    const mw = earlyBlock({
+      enableAdaptiveBlocking: true,
+      adaptiveBlocking: {
+        maxStrikes: 2,
+        windowSeconds: 30,
+        blockDurationSeconds: 60,
+        exemptIps: ['127.0.0.1'],
+        now: () => nowMs,
+      },
+    });
+
+    // 2 strikes at t=0
+    runMiddleware(mw, { originalUrl: '/.env', socket: { remoteAddress: '198.51.100.5' } });
+    runMiddleware(mw, { originalUrl: '/.env', socket: { remoteAddress: '198.51.100.5' } });
+
+    // Advance 31s -> old strikes expire, so another strike does NOT trigger ban
+    nowMs += 31_000;
+    runMiddleware(mw, { originalUrl: '/.env', socket: { remoteAddress: '198.51.100.5' } });
+    assert.equal(mw.getStrikeInfo('198.51.100.5').isBlocked, false);
+    assert.equal(mw.getStrikeInfo('198.51.100.5').strikes, 1);
+
+    // Exempt IP never accumulates strikes or gets banned
+    for (let i = 0; i < 5; i++) {
+      runMiddleware(mw, { originalUrl: '/.env', socket: { remoteAddress: '127.0.0.1' } });
+    }
+    assert.equal(mw.getStrikeInfo('127.0.0.1').isBlocked, false);
+    assert.equal(
+      runMiddleware(mw, { originalUrl: '/api/ok', socket: { remoteAddress: '127.0.0.1' } }).nextCalled,
+      true,
+    );
+
+    // Manual unblockIp and clearStrikes
+    runMiddleware(mw, { originalUrl: '/.env', socket: { remoteAddress: '198.51.100.5' } });
+    runMiddleware(mw, { originalUrl: '/.env', socket: { remoteAddress: '198.51.100.5' } });
+    assert.equal(mw.getStrikeInfo('198.51.100.5').isBlocked, true);
+    mw.unblockIp('198.51.100.5');
+    assert.equal(mw.getStrikeInfo('198.51.100.5').isBlocked, false);
+
+    // Bounded maxTrackedIps eviction
+    const tracker = new StrikeTracker({ maxStrikes: 1, maxTrackedIps: 2, now: () => nowMs });
+    tracker.recordStrike('1.1.1.1');
+    tracker.recordStrike('2.2.2.2');
+    tracker.recordStrike('3.3.3.3'); // evicts 1.1.1.1
+    assert.equal(tracker.getInfo('1.1.1.1').strikes, 0);
+    assert.equal(tracker.getInfo('2.2.2.2').strikes, 1);
+    assert.equal(tracker.getInfo('3.3.3.3').strikes, 1);
+    mw.clearStrikes();
+  });
+
+  it('supports dryRun: true (report-only mode) without blocking requests', () => {
+    const logs = [];
+    const hookEvents = [];
+    const mw = earlyBlock({
+      dryRun: true,
+      enableLogging: true,
+      logger: (event) => logs.push(event),
+      onBlock: (_req, _res, ctx) => hookEvents.push(ctx),
+    });
+
+    const probe = runMiddleware(mw, { originalUrl: '/.env' });
+    assert.equal(probe.nextCalled, true);
+    assert.equal(probe.res.ended, false);
+
+    const traversal = runMiddleware(mw, { originalUrl: '/../../etc/passwd' });
+    assert.equal(traversal.nextCalled, true);
+    assert.equal(traversal.res.ended, false);
+
+    assert.equal(hookEvents.length, 2);
+    assert.equal(hookEvents[0].dryRun, true);
+    assert.equal(hookEvents[0].reason, 'probe_pattern');
+    assert.equal(hookEvents[1].dryRun, true);
+    assert.equal(hookEvents[1].reason, 'path_traversal');
+
+    assert.equal(logs.length, 2);
+    assert.equal(logs[0].dryRun, true);
+    assert.equal(logs[0].blockedBy, 'probePattern:/.env');
   });
 });
