@@ -19,6 +19,7 @@ import type {
   MiddlewareLogEvent,
   NextFunction,
   RequestLike,
+  RequiredHeaderRule,
   ResponseLike,
   SanitizeTarget,
 } from './types.js';
@@ -38,31 +39,94 @@ function buildExtensionRegex(extensions: string[]): RegExp | null {
 }
 
 function getHeader(req: RequestLike, name: string): string | undefined {
-  const headers = req.headers;
-  if (!headers) return undefined;
-
   const target = name.toLowerCase();
-  const direct = headers[target] ?? headers[name];
-  if (typeof direct === 'string') return direct;
-  if (Array.isArray(direct)) return direct[0];
+  const headers = req.headers;
+  if (headers) {
+    const direct = headers[target] ?? headers[name];
+    if (typeof direct === 'string') return direct;
+    if (Array.isArray(direct)) return direct[0];
 
-  for (const [key, val] of Object.entries(headers)) {
-    if (key.toLowerCase() === target) {
-      return Array.isArray(val) ? val[0] : val;
+    for (const [key, val] of Object.entries(headers)) {
+      if (key.toLowerCase() === target) {
+        return Array.isArray(val) ? val[0] : val;
+      }
     }
   }
+
+  // Fallback to Node's rawHeaders ([name, value, name, value, ...])
+  if (Array.isArray(req.rawHeaders)) {
+    for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
+      if (req.rawHeaders[i]?.toLowerCase() === target) {
+        return req.rawHeaders[i + 1];
+      }
+    }
+  }
+
   return undefined;
 }
 
+function hasNonEmptyHeader(req: RequestLike, name: string): boolean {
+  const value = getHeader(req, name);
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function evaluateHeaderRule(req: RequestLike, rule: RequiredHeaderRule): boolean {
+  if (typeof rule === 'string') {
+    return hasNonEmptyHeader(req, rule);
+  }
+  if (Array.isArray(rule)) {
+    return rule.every((h) => hasNonEmptyHeader(req, h));
+  }
+  if ('allOf' in rule) {
+    return rule.allOf.every((sub) => evaluateHeaderRule(req, sub));
+  }
+  if ('anyOf' in rule) {
+    return rule.anyOf.some((sub) => evaluateHeaderRule(req, sub));
+  }
+  return false;
+}
+
+export const DEFAULT_BLOCKED_USER_AGENTS: readonly string[] = [
+  'sqlmap',
+  'nikto',
+  'nmap',
+  'masscan',
+  'zgrab',
+  'gobuster',
+  'dirbuster',
+  'wfuzz',
+  'nuclei',
+  'wpscan',
+  'acunetix',
+  'nessus',
+];
+
+/**
+ * Normalizes a client IP by trimming whitespace and stripping the IPv6-mapped IPv4 prefix (`::ffff:`).
+ */
+export function normalizeIp(ip: string): string {
+  return ip.trim().replace(/^::ffff:/i, '');
+}
+
+function normalizeIpMatchers(matchers: Array<string | RegExp>): Array<string | RegExp> {
+  return matchers.map((m) => (typeof m === 'string' ? normalizeIp(m) : m));
+}
+
 function getClientIp(req: RequestLike, trustProxy: boolean): string | undefined {
+  let raw: string | undefined;
   if (trustProxy) {
     const forwarded = getHeader(req, 'x-forwarded-for');
     if (forwarded) {
       const first = forwarded.split(',')[0]?.trim();
-      if (first) return first;
+      if (first) raw = first;
     }
   }
-  return req.ip || req.socket?.remoteAddress;
+  if (!raw) {
+    raw = req.ip || req.socket?.remoteAddress;
+  }
+  if (!raw) return undefined;
+  const normalized = normalizeIp(raw);
+  return normalized || undefined;
 }
 
 function matchesAny(value: string, matchers: Array<string | RegExp>, caseInsensitive = false): boolean {
@@ -175,6 +239,13 @@ export function earlyBlock(options: EarlyBlockOptions = {}): EarlyBlockMiddlewar
     allowedIps,
     trustProxy = false,
     blockedUserAgents = [],
+    enableScannerUserAgentBlock = false,
+    blockEmptyUserAgent = false,
+    requireAuthHeader = false,
+    requiredHeaders,
+    headerExcludePaths = [],
+    missingHeaderStatusCode = 401,
+    missingHeaderResponseBody = { detail: 'Unauthorized' },
     blockIf,
     statusCode = 404,
     responseBody = { detail: 'Not Found' },
@@ -193,6 +264,10 @@ export function earlyBlock(options: EarlyBlockOptions = {}): EarlyBlockMiddlewar
     dryRun = false,
   } = options;
 
+  const normalizedBlockedIps = normalizeIpMatchers(blockedIps);
+  const normalizedAllowedIps = allowedIps ? normalizeIpMatchers(allowedIps) : undefined;
+  const normalizedExemptIps = normalizeIpMatchers(adaptiveBlocking.exemptIps ?? []);
+
   const strikeTracker = enableAdaptiveBlocking
     ? new StrikeTracker(adaptiveBlocking)
     : null;
@@ -200,7 +275,7 @@ export function earlyBlock(options: EarlyBlockOptions = {}): EarlyBlockMiddlewar
   const strikeResponseBody = adaptiveBlocking.strikeResponseBody ?? {
     detail: 'Too Many Requests',
   };
-  const exemptIps = adaptiveBlocking.exemptIps ?? [];
+  const exemptIps = normalizedExemptIps;
 
   const activePatternSet = new Set<string>(
     [...(patterns ?? DEFAULT_BLOCKED_PATTERNS), ...extraPatterns].map((p) =>
@@ -225,6 +300,10 @@ export function earlyBlock(options: EarlyBlockOptions = {}): EarlyBlockMiddlewar
 
   let extensionRegex = buildExtensionRegex([...activeExtensionSet]);
   const activeAllowPaths: Array<string | RegExp> = [...allowPaths];
+  const activeBlockedUserAgents: Array<string | RegExp> = [
+    ...(enableScannerUserAgentBlock ? DEFAULT_BLOCKED_USER_AGENTS : []),
+    ...blockedUserAgents,
+  ];
 
   const blockedMethodSet = new Set(blockedMethods.map((m) => m.toUpperCase()));
   const allowedMethodSet = allowedMethods
@@ -335,20 +414,54 @@ export function earlyBlock(options: EarlyBlockOptions = {}): EarlyBlockMiddlewar
     }
 
     // 2. IP allow/block checks
-    if (allowedIps && (!clientIp || !matchesAny(clientIp, allowedIps))) {
+    if (normalizedAllowedIps && (!clientIp || !matchesAny(clientIp, normalizedAllowedIps))) {
       reject('blocked_ip', clientIp, 'allowedIps');
       return;
     }
-    if (blockedIps.length > 0 && clientIp && matchesAny(clientIp, blockedIps)) {
+    if (normalizedBlockedIps.length > 0 && clientIp && matchesAny(clientIp, normalizedBlockedIps)) {
       reject('blocked_ip', clientIp, `blockedIps:${clientIp}`);
       return;
     }
 
     // 3. User-Agent checks
-    if (blockedUserAgents.length > 0 && userAgent) {
-      if (matchesSubstringOrRegex(userAgent, blockedUserAgents)) {
+    if (blockEmptyUserAgent && (!userAgent || !userAgent.trim())) {
+      reject('blocked_user_agent', 'empty', 'blockEmptyUserAgent');
+      return;
+    }
+    if (activeBlockedUserAgents.length > 0 && userAgent) {
+      if (matchesSubstringOrRegex(userAgent, activeBlockedUserAgents)) {
         reject('blocked_user_agent', userAgent, 'blockedUserAgents');
         return;
+      }
+    }
+
+    // 3.5 Required header / auth header checks
+    if (requireAuthHeader || requiredHeaders !== undefined) {
+      const isHeaderExcluded =
+        headerExcludePaths.length > 0 &&
+        matchesAny(rawPath, headerExcludePaths, true);
+
+      if (!isHeaderExcluded) {
+        if (requireAuthHeader && !hasNonEmptyHeader(req, 'authorization')) {
+          reject(
+            'missing_header',
+            'authorization',
+            'requireAuthHeader',
+            missingHeaderStatusCode,
+            missingHeaderResponseBody,
+          );
+          return;
+        }
+        if (requiredHeaders !== undefined && !evaluateHeaderRule(req, requiredHeaders)) {
+          reject(
+            'missing_header',
+            'Required header condition not satisfied',
+            'requiredHeaders',
+            missingHeaderStatusCode,
+            missingHeaderResponseBody,
+          );
+          return;
+        }
       }
     }
 
@@ -582,7 +695,101 @@ export function earlyBlock(options: EarlyBlockOptions = {}): EarlyBlockMiddlewar
     return middleware;
   };
 
+  middleware.addBlockedUserAgent = (ua: string | RegExp) => {
+    if (typeof ua === 'string') {
+      const trimmed = ua.trim();
+      if (
+        trimmed &&
+        !activeBlockedUserAgents.some(
+          (item) => typeof item === 'string' && item.toLowerCase() === trimmed.toLowerCase(),
+        )
+      ) {
+        activeBlockedUserAgents.push(trimmed);
+      }
+    } else if (
+      !activeBlockedUserAgents.some(
+        (item) =>
+          item instanceof RegExp &&
+          item.source === ua.source &&
+          item.flags === ua.flags,
+      )
+    ) {
+      activeBlockedUserAgents.push(ua);
+    }
+    return middleware;
+  };
+
+  middleware.addBlockedUserAgents = (uas: Array<string | RegExp>) => {
+    for (const ua of uas) middleware.addBlockedUserAgent(ua);
+    return middleware;
+  };
+
+  middleware.removeBlockedUserAgent = (ua: string | RegExp) => {
+    for (let i = activeBlockedUserAgents.length - 1; i >= 0; i--) {
+      const item = activeBlockedUserAgents[i];
+      if (typeof ua === 'string' && typeof item === 'string') {
+        if (item.toLowerCase() === ua.trim().toLowerCase()) {
+          activeBlockedUserAgents.splice(i, 1);
+        }
+      } else if (ua instanceof RegExp && item instanceof RegExp) {
+        if (item.source === ua.source && item.flags === ua.flags) {
+          activeBlockedUserAgents.splice(i, 1);
+        }
+      }
+    }
+    return middleware;
+  };
+
+  middleware.getBlockedUserAgents = () => [...activeBlockedUserAgents];
+
   return middleware;
+}
+
+/**
+ * Addon middleware that blocks all requests matching the specified User-Agent(s)
+ * (substrings are matched case-insensitively, or RegExps).
+ *
+ * Usage:
+ * ```ts
+ * app.use(blockUserAgent('BadBot'));
+ * app.use(blockUserAgent(['sqlmap', /nikto/i], { statusCode: 403 }));
+ * ```
+ */
+export function blockUserAgent(
+  userAgents: string | RegExp | Array<string | RegExp>,
+  options: Omit<EarlyBlockOptions, 'blockedUserAgents'> = {},
+): EarlyBlockMiddleware {
+  const list = Array.isArray(userAgents) ? userAgents : [userAgents];
+  return earlyBlock({
+    blockPathTraversal: false,
+    patterns: [],
+    blockedExtensions: [],
+    ...options,
+    blockedUserAgents: list,
+  });
+}
+
+/**
+ * Addon middleware that blocks all requests unless the specified required header rule
+ * is satisfied (supports single header, AND arrays, and nested `{ anyOf, allOf }` rules).
+ *
+ * Usage:
+ * ```ts
+ * // Require (x-api-key AND x-signature) OR authorization
+ * app.use(requireHeaders({ anyOf: [['x-api-key', 'x-signature'], 'authorization'] }));
+ * ```
+ */
+export function requireHeaders(
+  rule: RequiredHeaderRule,
+  options: Omit<EarlyBlockOptions, 'requiredHeaders'> = {},
+): EarlyBlockMiddleware {
+  return earlyBlock({
+    blockPathTraversal: false,
+    patterns: [],
+    blockedExtensions: [],
+    ...options,
+    requiredHeaders: rule,
+  });
 }
 
 /**

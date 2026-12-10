@@ -7,9 +7,12 @@ import { describe, it } from 'node:test';
 import earlyBlock, {
   DEFAULT_BLOCKED_PATTERNS,
   StrikeTracker,
+  blockUserAgent,
   earlyBlockProbes,
   extractPathname,
   hasPathTraversal,
+  normalizeIp,
+  requireHeaders,
 } from '../dist/esm/index.js';
 
 const require = createRequire(import.meta.url);
@@ -596,5 +599,193 @@ describe('req-shield / earlyBlock', () => {
     assert.equal(logs.length, 2);
     assert.equal(logs[0].dryRun, true);
     assert.equal(logs[0].blockedBy, 'probePattern:/.env');
+  });
+
+  it('normalizes IPv6-mapped IPv4 (::ffff:) and whitespace in blockedIps, allowedIps, and adaptiveBlocking', () => {
+    assert.equal(normalizeIp('  ::ffff:82.158.198.218  '), '82.158.198.218');
+    assert.equal(normalizeIp('::FFFF:10.0.0.1'), '10.0.0.1');
+
+    const mwBlocked = earlyBlock({
+      blockedIps: ['82.158.198.218'],
+    });
+    assert.equal(
+      runMiddleware(mwBlocked, {
+        originalUrl: '/api/health',
+        socket: { remoteAddress: '::ffff:82.158.198.218' },
+      }).nextCalled,
+      false,
+    );
+    assert.equal(
+      runMiddleware(mwBlocked, {
+        originalUrl: '/api/health',
+        ip: '  ::FFFF:82.158.198.218  ',
+      }).nextCalled,
+      false,
+    );
+
+    const mwAllowed = earlyBlock({
+      allowedIps: ['::ffff:10.0.0.1'],
+    });
+    assert.equal(
+      runMiddleware(mwAllowed, {
+        originalUrl: '/api/health',
+        ip: ' 10.0.0.1 ',
+      }).nextCalled,
+      true,
+    );
+
+    const mwAdaptive = earlyBlock({
+      enableAdaptiveBlocking: true,
+      adaptiveBlocking: { maxStrikes: 1, windowSeconds: 60, blockDurationSeconds: 60 },
+    });
+    runMiddleware(mwAdaptive, {
+      originalUrl: '/.env',
+      socket: { remoteAddress: '::ffff:203.0.113.50' },
+    });
+    runMiddleware(mwAdaptive, {
+      originalUrl: '/.git',
+      ip: '203.0.113.50',
+    });
+    assert.equal(mwAdaptive.getStrikeInfo('::ffff:203.0.113.50').isBlocked, true);
+    assert.equal(mwAdaptive.getStrikeInfo('203.0.113.50').isBlocked, true);
+    assert.equal(
+      runMiddleware(mwAdaptive, {
+        originalUrl: '/api/ok',
+        socket: { remoteAddress: '203.0.113.50' },
+      }).res.statusCode,
+      429,
+    );
+  });
+
+  it('supports blockUserAgent addon, chainable UA methods, enableScannerUserAgentBlock, and blockEmptyUserAgent', () => {
+    // Standalone addon: blocks all requests matching the specified User-Agent(s)
+    const uaGuard = blockUserAgent(['BadBot', /evil-crawler/i], { statusCode: 403 });
+    assert.equal(
+      runMiddleware(uaGuard, {
+        originalUrl: '/api/health',
+        headers: { 'user-agent': 'MyBadBot/2.0' },
+      }).res.statusCode,
+      403,
+    );
+    assert.equal(
+      runMiddleware(uaGuard, {
+        originalUrl: '/api/health',
+        headers: { 'user-agent': 'Evil-Crawler/1.0' },
+      }).nextCalled,
+      false,
+    );
+    // Does not block /.env since blockUserAgent only enforces User-Agent rules
+    assert.equal(
+      runMiddleware(uaGuard, {
+        originalUrl: '/.env',
+        headers: { 'user-agent': 'Mozilla/5.0' },
+      }).nextCalled,
+      true,
+    );
+
+    // Chainable methods + enableScannerUserAgentBlock + blockEmptyUserAgent
+    const mw = earlyBlock({
+      enableScannerUserAgentBlock: true,
+      blockEmptyUserAgent: true,
+    });
+
+    assert.equal(
+      runMiddleware(mw, { originalUrl: '/api/ok', headers: {} }).nextCalled,
+      false,
+    );
+    assert.equal(
+      runMiddleware(mw, { originalUrl: '/api/ok', headers: { 'user-agent': 'nuclei - Open-source' } }).nextCalled,
+      false,
+    );
+
+    mw.addBlockedUserAgent('CustomScraper').addBlockedUserAgents([/headless/i]);
+    assert.equal(
+      runMiddleware(mw, { originalUrl: '/api/ok', headers: { 'user-agent': 'CustomScraper/1.0' } }).nextCalled,
+      false,
+    );
+    assert.equal(
+      runMiddleware(mw, { originalUrl: '/api/ok', headers: { 'user-agent': 'HeadlessChrome' } }).nextCalled,
+      false,
+    );
+
+    mw.removeBlockedUserAgent('CustomScraper');
+    assert.equal(
+      runMiddleware(mw, { originalUrl: '/api/ok', headers: { 'user-agent': 'CustomScraper/1.0' } }).nextCalled,
+      true,
+    );
+    assert.ok(mw.getBlockedUserAgents().length > 0);
+  });
+
+  it('enforces requireAuthHeader, (A && B) || C requiredHeaders, rawHeaders fallback, and headerExcludePaths', () => {
+    // 1. requireAuthHeader + rawHeaders fallback + headerExcludePaths
+    const authMw = earlyBlock({
+      requireAuthHeader: true,
+      headerExcludePaths: ['/health'],
+    });
+
+    const missing = runMiddleware(authMw, { originalUrl: '/api/private', headers: {} });
+    assert.equal(missing.nextCalled, false);
+    assert.equal(missing.res.statusCode, 401);
+    assert.deepEqual(missing.res.body, { detail: 'Unauthorized' });
+
+    // Empty Authorization header is rejected
+    assert.equal(
+      runMiddleware(authMw, {
+        originalUrl: '/api/private',
+        headers: { authorization: '   ' },
+      }).nextCalled,
+      false,
+    );
+
+    // Excluded path passes without Authorization
+    assert.equal(
+      runMiddleware(authMw, { originalUrl: '/health', headers: {} }).nextCalled,
+      true,
+    );
+
+    // rawHeaders fallback works even if headers map is empty
+    assert.equal(
+      runMiddleware(authMw, {
+        originalUrl: '/api/private',
+        headers: {},
+        rawHeaders: ['Authorization', 'Bearer secret-token'],
+      }).nextCalled,
+      true,
+    );
+
+    // 2. (A && B) || C via requiredHeaders / requireHeaders addon
+    const headerGuard = requireHeaders({
+      anyOf: [['x-client-id', 'x-signature'], 'authorization'],
+    });
+
+    // Neither (A && B) nor C -> blocked 401
+    assert.equal(
+      runMiddleware(headerGuard, { originalUrl: '/api/data', headers: {} }).res.statusCode,
+      401,
+    );
+    // Only A (missing B and C) -> blocked 401
+    assert.equal(
+      runMiddleware(headerGuard, {
+        originalUrl: '/api/data',
+        headers: { 'x-client-id': 'abc' },
+      }).nextCalled,
+      false,
+    );
+    // A && B -> allowed
+    assert.equal(
+      runMiddleware(headerGuard, {
+        originalUrl: '/api/data',
+        headers: { 'x-client-id': 'abc', 'x-signature': 'sig123' },
+      }).nextCalled,
+      true,
+    );
+    // C alone -> allowed
+    assert.equal(
+      runMiddleware(headerGuard, {
+        originalUrl: '/api/data',
+        headers: { authorization: 'Bearer tok' },
+      }).nextCalled,
+      true,
+    );
   });
 });

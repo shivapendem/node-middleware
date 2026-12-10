@@ -57,11 +57,16 @@ export class StrikeTracker {
     }
   }
 
+  private normalize(ip: string): string {
+    return ip.trim().replace(/^::ffff:/i, '');
+  }
+
   /**
    * Returns `true` if the IP is currently under a temporary adaptive ban.
    */
   isBlocked(ip: string): boolean {
-    const record = this.records.get(ip);
+    const key = this.normalize(ip);
+    const record = this.records.get(key);
     if (!record) return false;
 
     const currentTime = this.now();
@@ -72,7 +77,7 @@ export class StrikeTracker {
     }
 
     if (record.timestamps.length === 0) {
-      this.records.delete(ip);
+      this.records.delete(key);
     }
     return false;
   }
@@ -81,8 +86,9 @@ export class StrikeTracker {
    * Records a blocked attempt for `ip`. Returns `true` if this strike triggered a temporary ban.
    */
   recordStrike(ip: string): boolean {
+    const key = this.normalize(ip);
     const currentTime = this.now();
-    const record = this.getOrCreate(ip);
+    const record = this.getOrCreate(key);
     this.prune(record, currentTime);
 
     if (record.blockedUntil !== null) {
@@ -102,7 +108,8 @@ export class StrikeTracker {
    * Returns current strike count and ban status for `ip`.
    */
   getInfo(ip: string): StrikeInfo {
-    const record = this.records.get(ip);
+    const key = this.normalize(ip);
+    const record = this.records.get(key);
     if (!record) {
       return { strikes: 0, blockedUntil: null, isBlocked: false };
     }
@@ -118,7 +125,7 @@ export class StrikeTracker {
   }
 
   unblock(ip: string): void {
-    this.records.delete(ip);
+    this.records.delete(this.normalize(ip));
   }
 
   clear(): void {

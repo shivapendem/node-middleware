@@ -8,6 +8,7 @@ export interface RequestLike {
   method?: string;
   ip?: string;
   headers?: Record<string, string | string[] | undefined>;
+  rawHeaders?: string[];
   query?: Record<string, unknown>;
   body?: unknown;
   params?: Record<string, unknown>;
@@ -69,6 +70,14 @@ export interface EarlyBlockMiddleware extends Middleware {
   unblockIp(ip: string): EarlyBlockMiddleware;
   /** Clear all tracked adaptive-blocking strikes and temporary bans. */
   clearStrikes(): EarlyBlockMiddleware;
+  /** Add a User-Agent substring (case-insensitive) or RegExp to block all matching requests. */
+  addBlockedUserAgent(ua: string | RegExp): EarlyBlockMiddleware;
+  /** Add multiple User-Agent substrings or RegExps to block. */
+  addBlockedUserAgents(uas: Array<string | RegExp>): EarlyBlockMiddleware;
+  /** Remove a User-Agent substring or RegExp from the active blocklist. */
+  removeBlockedUserAgent(ua: string | RegExp): EarlyBlockMiddleware;
+  /** Return a snapshot of currently active blocked User-Agent matchers. */
+  getBlockedUserAgents(): Array<string | RegExp>;
 }
 
 export type BlockReason =
@@ -78,6 +87,7 @@ export type BlockReason =
   | 'blocked_method'
   | 'blocked_ip'
   | 'blocked_user_agent'
+  | 'missing_header'
   | 'prototype_pollution'
   | 'nosql_injection'
   | 'url_too_long'
@@ -89,6 +99,22 @@ export interface StrikeInfo {
   blockedUntil: number | null;
   isBlocked: boolean;
 }
+
+/**
+ * Boolean expression for required HTTP headers:
+ * - `string`: that header must be present and non-empty
+ * - `string[]`: all listed headers must be present (AND)
+ * - `{ allOf: RequiredHeaderRule[] }`: all nested rules must pass (AND)
+ * - `{ anyOf: RequiredHeaderRule[] }`: at least one nested rule must pass (OR)
+ *
+ * Example `(a && b) || c`:
+ * `{ anyOf: [['x-api-key', 'x-signature'], 'authorization'] }`
+ */
+export type RequiredHeaderRule =
+  | string
+  | string[]
+  | { allOf: RequiredHeaderRule[] }
+  | { anyOf: RequiredHeaderRule[] };
 
 export interface AdaptiveBlockingOptions {
   /**
@@ -279,6 +305,49 @@ export interface EarlyBlockOptions {
    * User-Agent substrings (case-insensitive) or RegExps to block.
    */
   blockedUserAgents?: Array<string | RegExp>;
+
+  /**
+   * Automatically block requests matching known vulnerability scanner User-Agents
+   * (e.g. `sqlmap`, `nikto`, `nmap`, `nuclei`, `wpscan`, `gobuster`, etc.).
+   * @default false
+   */
+  enableScannerUserAgentBlock?: boolean;
+
+  /**
+   * Block requests that have a missing or empty `User-Agent` header.
+   * @default false
+   */
+  blockEmptyUserAgent?: boolean;
+
+  /**
+   * Shorthand to require a non-empty `Authorization` header on requests.
+   * @default false
+   */
+  requireAuthHeader?: boolean;
+
+  /**
+   * Required header rule (e.g. `'authorization'`, `['x-api-key', 'x-signature']`,
+   * or `{ anyOf: [['a', 'b'], 'c'] }` for `(a && b) || c`).
+   */
+  requiredHeaders?: RequiredHeaderRule;
+
+  /**
+   * Paths or patterns that bypass `requireAuthHeader` / `requiredHeaders` checks
+   * (e.g. `['/health', '/login']`).
+   */
+  headerExcludePaths?: Array<string | RegExp>;
+
+  /**
+   * HTTP status code returned when a required header is missing.
+   * @default 401
+   */
+  missingHeaderStatusCode?: number;
+
+  /**
+   * Response body (or factory) returned when a required header is missing.
+   * @default { detail: 'Unauthorized' }
+   */
+  missingHeaderResponseBody?: unknown | ((req: RequestLike, ctx: BlockContext) => unknown);
 
   /**
    * Custom predicate to block requests. Return `true` or a non-empty reason string to block.

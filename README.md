@@ -166,6 +166,58 @@ guard.unblockIp('203.0.113.10');
 guard.clearStrikes();
 ```
 
+### User-Agent Blocking Addon (`blockUserAgent`)
+
+Use `blockUserAgent` as a dedicated middleware addon to block all requests matching specific User-Agent(s), or use `addBlockedUserAgent` / `enableScannerUserAgentBlock` / `blockEmptyUserAgent` on `earlyBlock()`:
+
+```ts
+import express from 'express';
+import earlyBlock, { blockUserAgent } from 'req-shield';
+
+const app = express();
+
+// Dedicated User-Agent blocking addon
+app.use(blockUserAgent(['BadBot', /evil-crawler/i], { statusCode: 403 }));
+
+// Or configure on earlyBlock() with chainable methods
+const guard = earlyBlock({
+  enableScannerUserAgentBlock: true, // blocks sqlmap, nikto, nmap, nuclei, wpscan, etc.
+  blockEmptyUserAgent: true,
+});
+guard.addBlockedUserAgent('CustomScraper').removeBlockedUserAgent('nmap');
+app.use(guard);
+```
+
+### Required Auth / Header Rules (`requireHeaders` & `requireAuthHeader`)
+
+Block requests that lack an `Authorization` header or fail custom `(A && B) || C` header presence rules (checks both `req.headers` and `req.rawHeaders`):
+
+```ts
+import express from 'express';
+import earlyBlock, { requireHeaders } from 'req-shield';
+
+const app = express();
+
+// Shorthand: require Authorization header (excluding /health)
+app.use(
+  earlyBlock({
+    requireAuthHeader: true,
+    headerExcludePaths: ['/health'],
+  }),
+);
+
+// Single header or array shorthand (all listed headers required)
+app.use(requireHeaders(['testtoken']));
+app.use(requireHeaders(['x-api-key', 'x-api-secret']));
+
+// Compound rule: require (x-client-id AND x-signature) OR authorization OR testtoken
+app.use(
+  requireHeaders({
+    anyOf: [['x-client-id', 'x-signature'], 'authorization', 'testtoken'],
+  }),
+);
+```
+
 ### Custom Configuration
 
 ```ts
@@ -210,6 +262,13 @@ app.use(
 | `allowedIps` | `Array<string \| RegExp>` | `undefined` | If set, only matching client IPs are allowed. |
 | `trustProxy` | `boolean` | `false` | Read client IP from `X-Forwarded-For` header. |
 | `blockedUserAgents` | `Array<string \| RegExp>` | `[]` | User-Agent substrings or RegExps to block. |
+| `enableScannerUserAgentBlock` | `boolean` | `false` | Block known vulnerability scanner User-Agents (`DEFAULT_BLOCKED_USER_AGENTS`). |
+| `blockEmptyUserAgent` | `boolean` | `false` | Block requests with a missing or empty `User-Agent` header. |
+| `requireAuthHeader` | `boolean` | `false` | Require a non-empty `Authorization` header. |
+| `requiredHeaders` | `RequiredHeaderRule` | `undefined` | Require header(s) via string, `string[]`, `{ allOf }`, or `{ anyOf }`. |
+| `headerExcludePaths` | `Array<string \| RegExp>` | `[]` | Paths that bypass `requireAuthHeader` / `requiredHeaders`. |
+| `missingHeaderStatusCode` | `number` | `401` | HTTP status code returned when a required header is missing. |
+| `missingHeaderResponseBody` | `unknown \| ((req, ctx) => unknown)` | `{ detail: 'Unauthorized' }` | Response body returned when a required header is missing. |
 | `blockIf` | `(req) => boolean \| string` | `undefined` | Custom predicate to block requests. |
 | `statusCode` | `number` | `404` | HTTP status code returned when blocked. |
 | `responseBody` | `unknown \| ((req, ctx) => unknown)` | `{ detail: 'Not Found' }` | Response body returned when blocked. |

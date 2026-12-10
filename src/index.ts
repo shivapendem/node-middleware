@@ -1,6 +1,13 @@
 import { earlyBlock, earlyBlockProbes } from './middleware.js';
 
-export { earlyBlock, earlyBlockProbes } from './middleware.js';
+export {
+  DEFAULT_BLOCKED_USER_AGENTS,
+  blockUserAgent,
+  earlyBlock,
+  earlyBlockProbes,
+  normalizeIp,
+  requireHeaders,
+} from './middleware.js';
 export {
   DEFAULT_BLOCKED_EXTENSIONS,
   DEFAULT_BLOCKED_PATTERNS,
@@ -27,6 +34,7 @@ export type {
   MiddlewareLogEvent,
   NextFunction,
   RequestLike,
+  RequiredHeaderRule,
   ResponseLike,
   SanitizationOptions,
   SanitizeTarget,

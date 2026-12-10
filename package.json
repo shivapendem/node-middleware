@@ -1,6 +1,6 @@
 {
   "name": "req-shield",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Zero-dependency Node.js / Express security middleware for early request blocking, path-traversal defense, and scanner probe protection.",
   "author": "shivapendem",
   "repository": {
